@@ -164,8 +164,8 @@ RUN --mount=type=bind,from=flashinfer-builder,source=/workspace/wheels,target=/m
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     uv pip install /mount/wheels/*.whl
 
-# ---- Install vLLM nightly (cu130 / aarch64) ----
-ARG VLLM_VERSION="vllm==0.17.0rc1.dev216+ga3189a08b.cu130"
+# ---- Install vLLM (cu130 / aarch64) ----
+ARG VLLM_VERSION="vllm==0.17.1"
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     pip install "${VLLM_VERSION}" \
       --index-url https://wheels.vllm.ai/nightly/cu130 \
@@ -237,40 +237,40 @@ RUN python3 /tmp/apply_sm121_patches.py
 # ---- NVFP4-specific patches ----
 
 # 3. Qwen3.5 VL MoE custom model class (GDN in_proj quant exclusion)
-COPY qwen3_5_vl_moe.py /usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/qwen3_5_vl_moe.py
+# COPY qwen3_5_vl_moe.py /usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/qwen3_5_vl_moe.py
 
 # 4. Override vLLM registry: Qwen3_5MoeForConditionalGeneration -> qwen3_5_vl_moe
-RUN python3 - <<'EOF'
-import sys
-
-path = "/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/registry.py"
-with open(path) as f:
-    src = f.read()
-
-old = (
-    '    "Qwen3_5MoeForConditionalGeneration": (\n'
-    '        "qwen3_5",\n'
-    '        "Qwen3_5MoeForConditionalGeneration",\n'
-    '    ),\n'
-)
-new = (
-    '    "Qwen3_5MoeForConditionalGeneration": (\n'
-    '        "qwen3_5_vl_moe",\n'
-    '        "Qwen3_5MoeForConditionalGeneration",\n'
-    '    ),\n'
-)
-
-if "qwen3_5_vl_moe" in src:
-    print("registry.py: already pointing to qwen3_5_vl_moe, skipping.")
-elif old not in src:
-    print("ERROR: Qwen3_5MoeForConditionalGeneration entry not found in registry.py", file=sys.stderr)
-    sys.exit(1)
-else:
-    src = src.replace(old, new, 1)
-    with open(path, "w") as f:
-        f.write(src)
-    print("registry.py: Qwen3_5MoeForConditionalGeneration redirected to qwen3_5_vl_moe.")
-EOF
+# RUN python3 - <<'EOF'
+# import sys
+#
+# path = "/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/registry.py"
+# with open(path) as f:
+#    src = f.read()
+#
+# old = (
+#    '    "Qwen3_5MoeForConditionalGeneration": (\n'
+#    '        "qwen3_5",\n'
+#    '        "Qwen3_5MoeForConditionalGeneration",\n'
+#    '    ),\n'
+# )
+# new = (
+#    '    "Qwen3_5MoeForConditionalGeneration": (\n'
+#    '        "qwen3_5_vl_moe",\n'
+#    '        "Qwen3_5MoeForConditionalGeneration",\n'
+#    '    ),\n'
+# )
+#
+# if "qwen3_5_vl_moe" in src:
+#    print("registry.py: already pointing to qwen3_5_vl_moe, skipping.")
+# elif old not in src:
+#    print("ERROR: Qwen3_5MoeForConditionalGeneration entry not found in registry.py", file=sys.stderr)
+#    sys.exit(1)
+# else:
+#    src = src.replace(old, new, 1)
+#    with open(path, "w") as f:
+#        f.write(src)
+#    print("registry.py: Qwen3_5MoeForConditionalGeneration redirected to qwen3_5_vl_moe.")
+# EOF
 
 # 5. GDN Triton allocator fix for linear-attention layers
 RUN python3 - <<'PYEOF'
@@ -643,67 +643,67 @@ print("Patched eagle.py: _get_positions() returns mrope_positions[:, :max_num_to
 PYEOF
 
 # 13. SpecDecoding metrics -- guard against negative counter values
-RUN python3 - <<'PYEOF'
-import sys
-
-path = "/usr/local/lib/python3.12/dist-packages/vllm/v1/spec_decode/metrics.py"
-with open(path) as f:
-    src = f.read()
-
-MARKER = "# [negative_counter_guard]"
-if MARKER in src:
-    print("spec_decode/metrics.py: negative counter guard already applied, skipping.")
-    sys.exit(0)
-
-old = (
-    "    def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):\n"
-    "        if not self.spec_decoding_enabled:\n"
-    "            return\n"
-    "        self.counter_spec_decode_num_drafts[engine_idx].inc(\n"
-    "            spec_decoding_stats.num_drafts\n"
-    "        )\n"
-    "        self.counter_spec_decode_num_draft_tokens[engine_idx].inc(\n"
-    "            spec_decoding_stats.num_draft_tokens\n"
-    "        )\n"
-    "        self.counter_spec_decode_num_accepted_tokens[engine_idx].inc(\n"
-    "            spec_decoding_stats.num_accepted_tokens\n"
-    "        )\n"
-    "        for pos, counter in enumerate(\n"
-    "            self.counter_spec_decode_num_accepted_tokens_per_pos[engine_idx]\n"
-    "        ):\n"
-    "            counter.inc(spec_decoding_stats.num_accepted_tokens_per_pos[pos])\n"
-)
-new = (
-    "    def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):\n"
-    "        " + MARKER + "\n"
-    "        # Guard all counter increments with max(0, value) to prevent\n"
-    "        # ValueError when num_accepted_tokens is negative.\n"
-    "        if not self.spec_decoding_enabled:\n"
-    "            return\n"
-    "        self.counter_spec_decode_num_drafts[engine_idx].inc(\n"
-    "            max(0, spec_decoding_stats.num_drafts)\n"
-    "        )\n"
-    "        self.counter_spec_decode_num_draft_tokens[engine_idx].inc(\n"
-    "            max(0, spec_decoding_stats.num_draft_tokens)\n"
-    "        )\n"
-    "        self.counter_spec_decode_num_accepted_tokens[engine_idx].inc(\n"
-    "            max(0, spec_decoding_stats.num_accepted_tokens)\n"
-    "        )\n"
-    "        for pos, counter in enumerate(\n"
-    "            self.counter_spec_decode_num_accepted_tokens_per_pos[engine_idx]\n"
-    "        ):\n"
-    "            counter.inc(max(0, spec_decoding_stats.num_accepted_tokens_per_pos[pos]))\n"
-)
-
-if old not in src:
-    print("ERROR: observe() anchor not found in spec_decode/metrics.py", file=sys.stderr)
-    sys.exit(1)
-
-src = src.replace(old, new, 1)
-with open(path, "w") as f:
-    f.write(src)
-print("Patched spec_decode/metrics.py: negative counter guard added.")
-PYEOF
+#RUN python3 - <<'PYEOF'
+#import sys
+#
+#path = "/usr/local/lib/python3.12/dist-packages/vllm/v1/spec_decode/metrics.py"
+#with open(path) as f:
+#    src = f.read()
+#
+#MARKER = "# [negative_counter_guard]"
+#if MARKER in src:
+#    print("spec_decode/metrics.py: negative counter guard already applied, skipping.")
+#    sys.exit(0)
+#
+#old = (
+#    "    def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):\n"
+#    "        if not self.spec_decoding_enabled:\n"
+#    "            return\n"
+#    "        self.counter_spec_decode_num_drafts[engine_idx].inc(\n"
+#    "            spec_decoding_stats.num_drafts\n"
+#    "        )\n"
+#    "        self.counter_spec_decode_num_draft_tokens[engine_idx].inc(\n"
+#    "            spec_decoding_stats.num_draft_tokens\n"
+#    "        )\n"
+#    "        self.counter_spec_decode_num_accepted_tokens[engine_idx].inc(\n"
+#    "            spec_decoding_stats.num_accepted_tokens\n"
+#    "        )\n"
+#    "        for pos, counter in enumerate(\n"
+#    "            self.counter_spec_decode_num_accepted_tokens_per_pos[engine_idx]\n"
+#    "        ):\n"
+#    "            counter.inc(spec_decoding_stats.num_accepted_tokens_per_pos[pos])\n"
+#)
+#new = (
+#    "    def observe(self, spec_decoding_stats: SpecDecodingStats, engine_idx: int = 0):\n"
+#    "        " + MARKER + "\n"
+#    "        # Guard all counter increments with max(0, value) to prevent\n"
+#    "        # ValueError when num_accepted_tokens is negative.\n"
+#    "        if not self.spec_decoding_enabled:\n"
+#    "            return\n"
+#    "        self.counter_spec_decode_num_drafts[engine_idx].inc(\n"
+#    "            max(0, spec_decoding_stats.num_drafts)\n"
+#    "        )\n"
+#    "        self.counter_spec_decode_num_draft_tokens[engine_idx].inc(\n"
+#    "            max(0, spec_decoding_stats.num_draft_tokens)\n"
+#    "        )\n"
+#    "        self.counter_spec_decode_num_accepted_tokens[engine_idx].inc(\n"
+#    "            max(0, spec_decoding_stats.num_accepted_tokens)\n"
+#    "        )\n"
+#    "        for pos, counter in enumerate(\n"
+#    "            self.counter_spec_decode_num_accepted_tokens_per_pos[engine_idx]\n"
+#    "        ):\n"
+#    "            counter.inc(max(0, spec_decoding_stats.num_accepted_tokens_per_pos[pos]))\n"
+#)
+#
+#if old not in src:
+#    print("ERROR: observe() anchor not found in spec_decode/metrics.py", file=sys.stderr)
+#    sys.exit(1)
+#
+#src = src.replace(old, new, 1)
+#with open(path, "w") as f:
+#    f.write(src)
+#print("Patched spec_decode/metrics.py: negative counter guard added.")
+#PYEOF
 
 # 14. FlashInfer autotuner -- config path to cache volume + exec()-based loader
 RUN python3 - <<'PYEOF'
